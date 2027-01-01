@@ -68,6 +68,12 @@ if not exist lwext4 (
     echo lwext4 folder already exists, skipping download.
 )
 
+
 echo.
+findstr /C:"Revision 0 ext2 has fixed inode geometry" lwext4\src\ext4_fs.c >nul
+if errorlevel 1 (
+    git -C lwext4 apply --ignore-space-change ../lwext4-rev0.patch
+    if errorlevel 1 exit /b 1
+)
 echo Requirements setup complete! You can now run build.bat.
 exit /b 0

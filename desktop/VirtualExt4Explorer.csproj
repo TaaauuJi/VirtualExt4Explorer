@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>../src/VirtualExt4Explorer.manifest</ApplicationManifest>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>

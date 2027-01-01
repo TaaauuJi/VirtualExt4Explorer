@@ -1,0 +1,21 @@
+diff --git a/src/ext4_fs.c b/src/ext4_fs.c
+index c7a99e7..db5bb0d 100644
+--- a/src/ext4_fs.c
++++ b/src/ext4_fs.c
+@@ -75,7 +75,15 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
+ 	if (r != EOK)
+ 		return r;
+ 
+-	if (!ext4_sb_check(&fs->sb))
++	/* Revision 0 ext2 has fixed inode geometry. These fields are
++     * implicit, so fill only the in-memory copy and never write it back. */
++    if (ext4_get32(&fs->sb, rev_level) == 0) {
++        ext4_set16(&fs->sb, inode_size, 128);
++        ext4_set32(&fs->sb, first_inode, 11);
++        fs->read_only = true;
++    }
++
++    if (!ext4_sb_check(&fs->sb))
+ 		return ENOTSUP;
+ 
+ 	bsize = ext4_sb_get_block_size(&fs->sb);

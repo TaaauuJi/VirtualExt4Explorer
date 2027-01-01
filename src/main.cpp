@@ -35,15 +35,16 @@
 #include "../imgui/backends/imgui_impl_dx11.h"
 #include "../imgui/misc/cpp/imgui_stdlib.h"
 #include "VHDManager.h"
+#include "ExplorerFS.h"
+#include "AOWManager.h"
+#include "Cli.h"
+#include <memory>
 
 // Data
 static ID3D11Device*            g_pd3dDevice = nullptr;
 static ID3D11DeviceContext*     g_pd3dDeviceContext = nullptr;
 static IDXGISwapChain*          g_pSwapChain = nullptr;
 static ID3D11RenderTargetView*  g_mainRenderTargetView = nullptr;
-
-struct ExplorerApp;
-static ExplorerApp*             g_pAppInstance = nullptr;
 
 // Forward declarations
 bool CreateDeviceD3D(HWND hWnd);
@@ -105,8 +106,13 @@ struct ClipboardItem {
 };
 
 struct ExplorerApp {
-    VHDManager vhd;
+    ExplorerFS vhd;
     std::string current_path = "/";
+    std::string filter, address, listed_path;
+    bool request_export = false;
+    bool Matches(const FileInfo& f) const {
+        return filter.empty() || f.name.find(filter) != std::string::npos;
+    }
     std::vector<FileInfo> files;
     std::atomic<bool> needs_refresh{false};
     std::string error_msg;
@@ -134,6 +140,29 @@ struct ExplorerApp {
     char perm_mode[16];
     char perm_uid[16];
     char perm_gid[16];
+
+    std::thread worker;
+    void WaitForWorker() {
+        if (worker.joinable()) worker.join();
+    }
+    ~ExplorerApp() { WaitForWorker(); }
+
+    template<class Job>
+    void StartWorker(Job job) {
+        WaitForWorker();
+        try {
+            worker = std::thread([this, job = std::move(job)]() mutable {
+                try { job(); }
+                catch (...) {
+                    SetErrorMsg("Background operation failed unexpectedly.");
+                    operation_running = false;
+                }
+            });
+        } catch (...) {
+            operation_running = false;
+            SetErrorMsg("Cannot start background operation.");
+        }
+    }
 
     // Background operations
     std::atomic<bool> operation_running{false};
@@ -167,6 +196,7 @@ struct ExplorerApp {
     }
 
     void OpenAndMountImage(const std::string& path) {
+        if (!vhd.FlushNoLock()) { SetErrorMsg(vhd.GetLastError()); return; }
         if (vhd.OpenVHD(path)) {
             const auto& parts = vhd.GetPartitions();
 
@@ -186,7 +216,7 @@ struct ExplorerApp {
             }
 
             if (mounted) {
-                current_path = "/";
+                current_path = "/"; clipboard.clear(); filter.clear(); request_export = false;
                 history_back.clear();
                 history_forward.clear();
                 needs_refresh = true;
@@ -204,122 +234,21 @@ struct ExplorerApp {
 
     void UnmountAndCloseImage() {
         if (operation_running) return;
+        if (!vhd.FlushNoLock()) { SetErrorMsg(vhd.GetLastError()); return; }
         vhd.CloseVHD();
         files.clear();
         selected_items.clear();
         last_clicked_index = -1;
-        current_path = "";
+        current_path = ""; clipboard.clear(); filter.clear(); request_export = false;
         history_back.clear();
         history_forward.clear();
         SetErrorMsg("");
         needs_refresh = false;
     }
 
-    void HandleDroppedFiles(const std::vector<std::string>& paths) {
-        if (operation_running) return;
-        if (paths.empty()) return;
-
-        bool is_single_vhd = false;
-        if (paths.size() == 1) {
-            size_t dot = paths[0].find_last_of('.');
-            if (dot != std::string::npos) {
-                std::string ext = paths[0].substr(dot + 1);
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                if (ext == "vhd" || ext == "vhdx" || ext == "vdi") {
-                    is_single_vhd = true;
-                }
-            }
-        }
-
-        if (!vhd.IsExt4Mounted() || is_single_vhd) {
-            std::string vhd_to_mount = "";
-            for (const auto& path : paths) {
-                size_t dot = path.find_last_of('.');
-                if (dot != std::string::npos) {
-                    std::string ext = path.substr(dot + 1);
-                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                    if (ext == "vhd" || ext == "vhdx" || ext == "vdi") {
-                        vhd_to_mount = path;
-                        break;
-                    }
-                }
-            }
-
-            if (!vhd_to_mount.empty()) {
-                if (vhd.IsExt4Mounted()) {
-                    vhd.UnmountExt4();
-                    files.clear();
-                }
-                OpenAndMountImage(vhd_to_mount);
-                return;
-            }
-
-            if (!vhd.IsExt4Mounted()) {
-                SetErrorMsg("Please mount a VHD image first to import files/folders, or drop a VHD file to mount it.");
-                return;
-            }
-        }
-
-        // If we get here, it means we are mounted, and the dropped items are files/folders to be imported
-        struct ImportItem {
-            std::string path;
-            std::string dest;
-            bool is_dir;
-        };
-        std::vector<ImportItem> items_to_import;
-        for (const auto& path : paths) {
-            DWORD dwAttrs = GetFileAttributesA(path.c_str());
-            if (dwAttrs == INVALID_FILE_ATTRIBUTES) continue;
-
-            size_t s = path.find_last_of("\\/");
-            std::string name = (s == std::string::npos) ? path : path.substr(s + 1);
-            std::string dest = GetFullPath(name);
-
-            bool is_dir = (dwAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            items_to_import.push_back({path, dest, is_dir});
-        }
-
-        if (items_to_import.empty()) return;
-
-        uint64_t total_size = 0;
-        for (const auto& item : items_to_import) {
-            total_size += vhd.GetHostSizeRecursive(item.path);
-        }
-
-        SetOperationStatus("Importing Dropped Items", "Copying dropped items...", total_size);
-        operation_running = true;
-
-        std::thread([this, items_to_import]() {
-            bool success = true;
-            std::string last_error;
-            auto progress_cb = [this](uint64_t increment) {
-                operation_current_bytes += increment;
-            };
-            for (const auto& item : items_to_import) {
-                if (item.is_dir) {
-                    if (!vhd.ImportRecursive(item.path, item.dest, progress_cb)) {
-                        success = false;
-                        last_error = "Failed to import folder '" + item.path + "': " + vhd.GetLastError();
-                        break;
-                    }
-                } else {
-                    if (!vhd.CopyFileFromHost(item.path, item.dest, progress_cb)) {
-                        success = false;
-                        last_error = "Failed to import file '" + item.path + "': " + vhd.GetLastError();
-                        break;
-                    }
-                }
-            }
-            std::lock_guard<std::mutex> lock(state_mutex);
-            if (!success) {
-                error_msg = last_error;
-            }
-            needs_refresh = true;
-            operation_running = false;
-        }).detach();
-    }
-
     void Refresh() {
+        if (listed_path != current_path) filter.clear();
+        address = listed_path = current_path;
         if (vhd.IsExt4Mounted()) {
             files.clear();
             if (!vhd.ListDirectoryInfo(current_path, files)) {
@@ -439,6 +368,25 @@ struct ExplorerApp {
                         }
                     }
                 }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Open AOW Rootfs (GameLoop)")) {
+                    if (operation_running) {
+                        SetErrorMsg("Please wait for the current operation to finish before opening another image.");
+                    } else {
+                        std::string root = AOWManager::DetectRoot();
+                        if (root.empty()) SetErrorMsg("GameLoop AOW rootfs not found; use 'Open AOW Rootfs (choose folder)...'.");
+                        else OpenAndMountImage(root);
+                    }
+                }
+                if (ImGui::MenuItem("Open AOW Rootfs (choose folder)...")) {
+                    if (operation_running) {
+                        SetErrorMsg("Please wait for the current operation to finish before opening another image.");
+                    } else {
+                        std::string root = PickFolder();
+                        if (!root.empty()) OpenAndMountImage(root);
+                    }
+                }
+                ImGui::Separator();
                 if (ImGui::BeginMenu("Partitions", vhd.IsOpen() && !operation_running)) {
                     std::vector<PartitionInfo> parts = vhd.GetPartitions();
                     int cur_part = vhd.GetMountedPartitionIndex();
@@ -446,10 +394,13 @@ struct ExplorerApp {
                         char l[64]; snprintf(l,64,"Part %d (%s)", i, parts[i].is_ext4?"ext4":"other");
                         bool is_mounted = (i == cur_part && vhd.IsExt4Mounted());
                         if (ImGui::MenuItem(l, NULL, is_mounted, parts[i].is_ext4)) {
-                            vhd.MountExt4Partition(i);
-                            current_path = "/";
+                            if (!vhd.FlushNoLock() || !vhd.MountExt4Partition(i)) {
+                                SetErrorMsg(vhd.GetLastError());
+                                continue;
+                            }
+                            current_path = "/"; clipboard.clear(); filter.clear(); request_export = false;
                             needs_refresh = true;
-                            SetErrorMsg("");
+                            SetErrorMsg(""); history_back.clear(); history_forward.clear();
                         }
                     }
                     ImGui::EndMenu();
@@ -466,6 +417,12 @@ struct ExplorerApp {
 
         // Toolbar
         bool toolbar_disabled = operation_running || !vhd.IsExt4Mounted();
+        if (ImGui::Button("Open image...") && !operation_running) {
+            auto path = OpenFileDialog();
+            if (!path.empty()) OpenAndMountImage(path);
+        }
+        ImGui::SameLine();
+        toolbar_disabled = operation_running || !vhd.IsExt4Mounted();
         ImGui::BeginDisabled(toolbar_disabled);
         if (ImGui::Button("<")) GoBack(); ImGui::SameLine();
         if (ImGui::Button(">")) GoForward(); ImGui::SameLine();
@@ -483,7 +440,7 @@ struct ExplorerApp {
                     uint64_t total_size = vhd.GetHostSizeRecursive(h);
                     SetOperationStatus("Importing File", "Copying " + n + " from host...", total_size);
                     operation_running = true;
-                    std::thread([this, h, dest, n]() {
+                    StartWorker([this, h, dest, n]() {
                         auto progress_cb = [this](uint64_t increment) {
                             operation_current_bytes += increment;
                         };
@@ -494,7 +451,7 @@ struct ExplorerApp {
                         }
                         needs_refresh = true;
                         operation_running = false;
-                    }).detach();
+                    });
                 }
             }
             if (ImGui::MenuItem("Folder...")) {
@@ -507,7 +464,7 @@ struct ExplorerApp {
                     uint64_t total_size = vhd.GetHostSizeRecursive(h);
                     SetOperationStatus("Importing Folder", "Copying " + n + " from host...", total_size);
                     operation_running = true;
-                    std::thread([this, h, dest, n]() {
+                    StartWorker([this, h, dest, n]() {
                         auto progress_cb = [this](uint64_t increment) {
                             operation_current_bytes += increment;
                         };
@@ -518,13 +475,13 @@ struct ExplorerApp {
                         }
                         needs_refresh = true;
                         operation_running = false;
-                    }).detach();
+                    });
                 }
             }
             ImGui::EndPopup();
         } ImGui::SameLine();
 
-        if (ImGui::Button("Export") && !selected_items.empty()) {
+        if ((ImGui::Button("Export") || request_export) && !selected_items.empty()) {
             if (selected_items.size() == 1) {
                 std::string name = *selected_items.begin();
                 bool is_dir = false; for(auto& f:files) if(f.name == name) { is_dir = f.is_dir; break; }
@@ -536,7 +493,7 @@ struct ExplorerApp {
                         uint64_t total_size = vhd.GetExt4SizeRecursive(src);
                         SetOperationStatus("Exporting Directory", "Copying " + name + " to host...", total_size);
                         operation_running = true;
-                        std::thread([this, src, dest, name]() {
+                        StartWorker([this, src, dest, name]() {
                             auto progress_cb = [this](uint64_t increment) {
                                 operation_current_bytes += increment;
                             };
@@ -546,7 +503,7 @@ struct ExplorerApp {
                                 error_msg = "Failed to export directory '" + name + "': " + vhd.GetLastError();
                             }
                             operation_running = false;
-                        }).detach();
+                        });
                     }
                 } else {
                     std::string h = SaveFileDialog(name);
@@ -555,7 +512,7 @@ struct ExplorerApp {
                         uint64_t total_size = vhd.GetExt4SizeRecursive(src);
                         SetOperationStatus("Exporting File", "Copying " + name + " to host...", total_size);
                         operation_running = true;
-                        std::thread([this, src, h, name]() {
+                        StartWorker([this, src, h, name]() {
                             auto progress_cb = [this](uint64_t increment) {
                                 operation_current_bytes += increment;
                             };
@@ -565,7 +522,7 @@ struct ExplorerApp {
                                 error_msg = "Failed to export file '" + name + "': " + vhd.GetLastError();
                             }
                             operation_running = false;
-                        }).detach();
+                        });
                     }
                 }
             } else {
@@ -580,7 +537,7 @@ struct ExplorerApp {
                     }
                     SetOperationStatus("Exporting Multiple Items", "Copying items to host...", total_size);
                     operation_running = true;
-                    std::thread([this, items]() {
+                    StartWorker([this, items]() {
                         bool success = true;
                         std::string last_error;
                         auto progress_cb = [this](uint64_t increment) {
@@ -598,7 +555,7 @@ struct ExplorerApp {
                             error_msg = "Failed to export: " + last_error;
                         }
                         operation_running = false;
-                    }).detach();
+                    });
                 }
             }
         } ImGui::SameLine();
@@ -612,113 +569,187 @@ struct ExplorerApp {
             ImGui::EndPopup();
         }
         ImGui::EndDisabled();
-
-        ImGui::PushItemWidth(-1);
-        if (ImGui::InputText("##Path", &current_path, ImGuiInputTextFlags_EnterReturnsTrue)) needs_refresh = true;
-        ImGui::PopItemWidth();
-
-        if (needs_refresh) Refresh();
-
-        { std::string err = GetErrorMsg();
-          if (!err.empty()) ImGui::TextColored(ImVec4(1,0,0,1), "Error: %s", err.c_str()); }
-
-        if (ImGui::BeginTable("Files", 3, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
-            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-            ImGui::TableHeadersRow();
-
-            for (int i=0; i<(int)files.size(); i++) {
-                const auto& file = files[i];
-                ImGui::PushID(i);
-                ImGui::TableNextRow(); ImGui::TableNextColumn();
-                
-                bool is_selected = selected_items.count(file.name) > 0;
-                ImGui::PushStyleColor(ImGuiCol_Text, GetFileColor(file));
-                
-                if (ImGui::Selectable(file.name.c_str(), is_selected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
-                    if (ImGui::IsMouseDoubleClicked(0) && file.is_dir) {
-                        Navigate(GetFullPath(file.name));
-                    } else {
-                        if (ImGui::GetIO().KeyCtrl) {
-                            if (is_selected) selected_items.erase(file.name); else selected_items.insert(file.name);
-                        } else if (ImGui::GetIO().KeyShift && last_clicked_index != -1) {
-                            selected_items.clear();
-                            int start = min(i, last_clicked_index), end = max(i, last_clicked_index);
-                            for (int j=start; j<=end; j++) selected_items.insert(files[j].name);
-                        } else {
-                            selected_items.clear(); selected_items.insert(file.name);
-                        }
-                        last_clicked_index = i;
-                    }
+        request_export = false;
+        if (needs_refresh && !operation_running) Refresh();
+        auto err = GetErrorMsg();
+        if (!err.empty()) ImGui::TextWrapped("%s", err.c_str());
+        if (!vhd.IsExt4Mounted() || operation_running) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", operation_running ? "Working..." : "Open a disk image or choose an Android root from Mount.");
+        } else {
+            ImGui::BeginDisabled(operation_running);
+            if (ImGui::GetContentRegionAvail().x > 720) {
+                ImGui::BeginChild("Places", ImVec2(166, 0), ImGuiChildFlags_Borders);
+                ImGui::TextDisabled("FILESYSTEM");
+                if (ImGui::Selectable("Root   /", current_path == "/")) Navigate("/");
+                if (current_path != "/" && ImGui::Selectable("Parent folder")) Navigate("..");
+                ImGui::Spacing();
+                ImGui::TextDisabled("RECENT FOLDERS");
+                int shown = 0;
+                for (auto it = history_back.rbegin(); it != history_back.rend() && shown < 8; ++it) {
+                    if (*it == "/" || *it == current_path) continue;
+                    ImGui::PushID(shown++);
+                    bool go = ImGui::Selectable(it->c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", it->c_str());
+                    ImGui::PopID();
+                    if (go) { Navigate(*it); break; }
                 }
-                ImGui::PopStyleColor();
+                ImGui::Separator();
+                ImGui::TextWrapped("%s", vhd.Describe().c_str());
+                ImGui::EndChild();
+                ImGui::SameLine();
+            }
+            if (needs_refresh) Refresh();
+            ImGui::BeginChild("Directory");
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * .64f);
+            if (ImGui::InputText("##Path", &address, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                if (!address.empty() && address.front() == '/') Navigate(address);
+                else SetErrorMsg("Enter an absolute Linux path beginning with /");
+            }
+            if (ImGui::IsItemDeactivated()) address = current_path;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputTextWithHint("##Filter", "Filter this folder", &filter)) {
+                selected_items.clear();
+                last_clicked_index = -1;
+            }
+            if (needs_refresh) Refresh();
+            int visible = 0;
+            if (ImGui::BeginTable("LinuxFiles", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
+                ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable, ImVec2(0, -ImGui::GetFrameHeightWithSpacing()))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
 
-                if (ImGui::BeginPopupContextItem()) {
-                    if (selected_items.count(file.name) == 0) {
-                        selected_items.clear();
-                        selected_items.insert(file.name);
-                        last_clicked_index = i;
+                ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+                ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 64);
+                ImGui::TableSetupColumn("UID : GID", ImGuiTableColumnFlags_WidthFixed, 110);
+                ImGui::TableHeadersRow();
+
+                for (int i=0; i<(int)files.size(); i++) {
+                    const auto& file = files[i]; if (!Matches(file)) continue; ++visible;
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow(); ImGui::TableNextColumn();
+
+                    bool is_selected = selected_items.count(file.name) > 0;
+                    const auto origin = ImGui::GetCursorScreenPos();
+                    const float h = ImGui::GetTextLineHeight();
+
+                    if (ImGui::Selectable("##entry", is_selected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                        if (ImGui::IsMouseDoubleClicked(0) && file.is_dir) {
+                            Navigate(GetFullPath(file.name));
+                        } else {
+                            if (ImGui::GetIO().KeyCtrl) {
+                                if (is_selected) selected_items.erase(file.name); else selected_items.insert(file.name);
+                            } else if (ImGui::GetIO().KeyShift && last_clicked_index != -1) {
+                                selected_items.clear();
+                                int start = min(i, last_clicked_index), end = max(i, last_clicked_index);
+                                for (int j=start; j<=end; j++) if (Matches(files[j])) selected_items.insert(files[j].name);
+                            } else {
+                                selected_items.clear(); selected_items.insert(file.name);
+                            }
+                            last_clicked_index = i;
+                        }
                     }
-                    if (ImGui::MenuItem("Cut")) { clipboard.clear(); for(auto& s:selected_items) clipboard.push_back({GetFullPath(s), true}); }
-                    if (ImGui::MenuItem("Copy")) { clipboard.clear(); for(auto& s:selected_items) clipboard.push_back({GetFullPath(s), false}); }
+                    auto* draw = ImGui::GetWindowDrawList();
+                    auto point = [&](float x, float y) {
+                        return ImVec2(origin.x + h*x, origin.y + h*y);
+                    };
+                    const auto tint = ImGui::GetColorU32(GetFileColor(file));
+                    if (file.is_dir) {
+                        draw->AddRectFilled(point(0,.12f), point(.51f,.46f), tint, 2);
+                        draw->AddRectFilled(point(0,.28f), point(1,.91f), tint, 2);
+                    } else {
+                        draw->AddRect(point(.12f,.05f), point(.86f,.96f), tint, 2);
+                        draw->AddLine(point(.28f,.43f), point(.7f,.43f), tint);
+                        draw->AddLine(point(.28f,.66f), point(.6f,.66f), tint);
+                    }
+                    draw->AddText(point(1.6f,0), ImGui::GetColorU32(ImGuiCol_Text), file.name.c_str());
+
+                    if (ImGui::BeginPopupContextItem()) {
+                        if (selected_items.count(file.name) == 0) {
+                            selected_items.clear();
+                            selected_items.insert(file.name);
+                            last_clicked_index = i;
+                        }
+                        bool single = selected_items.size() == 1;
+                        if (single && file.is_dir && ImGui::MenuItem("Open folder")) Navigate(GetFullPath(file.name));
+                        if (ImGui::MenuItem("Export to Windows...")) request_export = true;
+                        if (ImGui::MenuItem("Copy Linux path", nullptr, false, single))
+                            ImGui::SetClipboardText(GetFullPath(file.name).c_str());
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Cut")) { clipboard.clear(); for(auto& s:selected_items) clipboard.push_back({GetFullPath(s), true}); }
+                        if (ImGui::MenuItem("Copy")) { clipboard.clear(); for(auto& s:selected_items) clipboard.push_back({GetFullPath(s), false}); }
+                        if (ImGui::MenuItem("Paste in current folder", NULL, false, !clipboard.empty())) DoPaste();
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Rename...", nullptr, false, single)) { rename_old=file.name; rename_new=file.name; show_rename_popup=true; }
+                        if (ImGui::MenuItem("Permissions and ownership...")) {
+                            perm_target = file;
+                            snprintf(perm_mode, 16, "%04o", file.mode & 07777);
+                            snprintf(perm_uid, 16, "%u", file.uid);
+                            snprintf(perm_gid, 16, "%u", file.gid);
+                            show_permissions_popup = true;
+                        }
+                        if (ImGui::MenuItem("Delete")) { show_delete_popup = true; }
+                        ImGui::EndPopup();
+                    }
+
+                    ImGui::TableNextColumn();
+                    if (file.is_dir) ImGui::Text("Folder");
+                    else {
+                        const char* ext = strrchr(file.name.c_str(), '.');
+                        ImGui::Text("%s", ext ? ext + 1 : "File");
+                    }
+
+                    ImGui::TableNextColumn();
+                    if (file.is_dir) ImGui::Text("-");
+                    else {
+                        if (file.size < 1024) ImGui::Text("%llu B", file.size);
+                        else if (file.size < 1024 * 1024) ImGui::Text("%.1f KB", file.size / 1024.0f);
+                        else if (file.size < 1024 * 1024 * 1024) ImGui::Text("%.1f MB", file.size / (1024.0f * 1024.0f));
+                        else ImGui::Text("%.1f GB", file.size / (1024.0f * 1024.0f * 1024.0f));
+                    }
+
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%04o", file.mode & 07777);
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%u : %u", file.uid, file.gid);
+                    ImGui::PopID();
+                }
+
+                if (!visible) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", files.empty() ? "Empty folder" : "No matching names");
+                }
+                if (ImGui::BeginPopupContextWindow("EmptySpace", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
+                    if (ImGui::BeginMenu("New")) {
+                        if (ImGui::MenuItem("Folder")) { rename_old=""; rename_new="New Folder"; show_rename_popup=true; }
+                        if (ImGui::MenuItem("File")) { rename_new="new_file.txt"; show_newfile_popup=true; }
+                        ImGui::EndMenu();
+                    }
                     if (ImGui::MenuItem("Paste", NULL, false, !clipboard.empty())) DoPaste();
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Rename")) { rename_old=file.name; rename_new=file.name; show_rename_popup=true; }
-                    if (ImGui::MenuItem("Permissions")) {
-                        perm_target = file;
-                        snprintf(perm_mode, 16, "%o", file.mode & 0777);
-                        snprintf(perm_uid, 16, "%u", file.uid);
-                        snprintf(perm_gid, 16, "%u", file.gid);
-                        show_permissions_popup = true;
-                    }
-                    if (ImGui::MenuItem("Delete")) { show_delete_popup = true; }
+                    if (ImGui::MenuItem("Copy folder path")) ImGui::SetClipboardText(current_path.c_str());
+                    if (ImGui::MenuItem("Refresh")) needs_refresh=true;
                     ImGui::EndPopup();
                 }
-
-                ImGui::TableNextColumn();
-                if (file.is_dir) ImGui::Text("Folder");
-                else {
-                    const char* ext = strrchr(file.name.c_str(), '.');
-                    ImGui::Text("%s", ext ? ext + 1 : "File");
-                }
-
-                ImGui::TableNextColumn();
-                if (file.is_dir) ImGui::Text("-");
-                else {
-                    if (file.size < 1024) ImGui::Text("%llu B", file.size);
-                    else if (file.size < 1024 * 1024) ImGui::Text("%.1f KB", file.size / 1024.0f);
-                    else if (file.size < 1024 * 1024 * 1024) ImGui::Text("%.1f MB", file.size / (1024.0f * 1024.0f));
-                    else ImGui::Text("%.1f GB", file.size / (1024.0f * 1024.0f * 1024.0f));
-                }
-
-                ImGui::PopID();
+                ImGui::EndTable();
             }
-            
-            if (ImGui::BeginPopupContextWindow("EmptySpace", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
-                if (ImGui::BeginMenu("New")) {
-                    if (ImGui::MenuItem("Folder")) { rename_old=""; rename_new="New Folder"; show_rename_popup=true; }
-                    if (ImGui::MenuItem("File")) { rename_new="new_file.txt"; show_newfile_popup=true; }
-                    ImGui::EndMenu();
-                }
-                if (ImGui::MenuItem("Paste", NULL, false, !clipboard.empty())) DoPaste();
-                ImGui::Separator();
-                if (ImGui::MenuItem("Refresh")) needs_refresh=true;
-                ImGui::EndPopup();
-            }
-            ImGui::EndTable();
+            ImGui::TextDisabled("%d of %d items    |    %d selected", visible, (int)files.size(), (int)selected_items.size());
+            ImGui::EndChild();
+            ImGui::EndDisabled();
         }
-
         if (show_permissions_popup) { ImGui::OpenPopup("Permissions"); show_permissions_popup=false; perm_recurse=false; }
         if (ImGui::BeginPopupModal("Permissions", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             if (selected_items.size() == 1) ImGui::Text("Item: %s", perm_target.name.c_str());
             else ImGui::Text("Items: %zu selected", selected_items.size());
-            
+
             ImGui::InputText("Mode (octal)", perm_mode, 16);
             ImGui::InputText("UID", perm_uid, 16);
             ImGui::InputText("GID", perm_gid, 16);
             ImGui::Checkbox("Recursive", &perm_recurse);
-            
+
             if (ImGui::Button("Apply", ImVec2(120,0))) {
                 uint32_t m = strtoul(perm_mode, NULL, 8);
                 uint32_t u = strtoul(perm_uid, NULL, 10);
@@ -754,7 +785,7 @@ struct ExplorerApp {
                 ImGui::Spacing();
                 ImGui::Separator();
                 ImGui::Spacing();
-                
+
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.1f, 0.15f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.7f, 0.05f, 0.1f, 1.0f));
@@ -769,7 +800,7 @@ struct ExplorerApp {
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::PopStyleColor(3);
-                
+
                 ImGui::SameLine();
                 if (ImGui::Button("Cancel", ImVec2(120, 0))) {
                     ImGui::CloseCurrentPopup();
@@ -781,7 +812,7 @@ struct ExplorerApp {
         if (show_rename_popup) { ImGui::OpenPopup("Rename Item"); show_rename_popup=false; }
         if (ImGui::BeginPopupModal("Rename Item", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::InputText("Name", &rename_new);
-            
+
             bool exists = false;
             for (const auto& file : files) {
                 if (file.name == rename_new && file.name != rename_old) {
@@ -792,11 +823,11 @@ struct ExplorerApp {
             if (exists) {
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Warning: An item with this name already exists!");
             }
-            
+
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
-            
+
             if (ImGui::Button("OK", ImVec2(120,0))) {
                 SetErrorMsg("");
                 if (rename_old.empty()) {
@@ -817,7 +848,7 @@ struct ExplorerApp {
         if (show_newfile_popup) { ImGui::OpenPopup("New File"); show_newfile_popup=false; }
         if (ImGui::BeginPopupModal("New File", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::InputText("Filename", &rename_new);
-            
+
             bool exists = false;
             for (const auto& file : files) {
                 if (file.name == rename_new) {
@@ -828,11 +859,11 @@ struct ExplorerApp {
             if (exists) {
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Warning: A file with this name already exists!");
             }
-            
+
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
-            
+
             if (ImGui::Button("Create", ImVec2(120,0))) {
                 SetErrorMsg("");
                 char tmpPath[MAX_PATH] = {0}, tmpFile[MAX_PATH] = {0};
@@ -862,7 +893,7 @@ struct ExplorerApp {
             ImGui::Text("%s", status.first.c_str());
             ImGui::Separator();
             ImGui::Text("%s", status.second.c_str());
-            
+
             uint64_t total = operation_total_bytes.load();
             uint64_t current = operation_current_bytes.load();
             if (total > 0) {
@@ -874,7 +905,7 @@ struct ExplorerApp {
             } else {
                 ImGui::Text("Calculating / Processing...");
             }
-            
+
             ImGui::Spacing();
             if (!operation_running) {
                 ImGui::CloseCurrentPopup();
@@ -886,40 +917,113 @@ struct ExplorerApp {
 };
 
 int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    // Headless diagnostics (no GUI):
+    //   --selftest-aow [root]          browse AOW rootfs -> %TEMP%\vee_aow_selftest.txt
+    if (lpCmdLine && strstr(lpCmdLine, "--selftest-aow")) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        FILE* c = nullptr;
+        freopen_s(&c, "CONOUT$", "w", stdout);
+        char logPath[MAX_PATH] = {0};
+        GetTempPathA(MAX_PATH, logPath);
+        strcat_s(logPath, "vee_aow_selftest.txt");
+        FILE* log = nullptr;
+        fopen_s(&log, logPath, "w");
+#define AOW_LOG(fmt, ...) do { printf(fmt, ##__VA_ARGS__); \
+    if (log) { fprintf(log, fmt, ##__VA_ARGS__); fflush(log); } } while (0)
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        std::string root;
+        for (int i = 0; i < argc; i++) {
+            if (!wcscmp(argv[i], L"--selftest-aow") && i + 1 < argc &&
+                argv[i + 1][0] != L'-') {
+                char b[MAX_PATH * 2] = {0};
+                WideCharToMultiByte(CP_UTF8, 0, argv[i + 1], -1, b, sizeof(b),
+                                    nullptr, nullptr);
+                root = b;
+            }
+        }
+        int rc = 0;
+        if (root.empty()) root = AOWManager::DetectRoot();
+        AOW_LOG("[aow] root: %s\n", root.c_str());
+        ExplorerFS fs;
+        if (root.empty() || !fs.OpenVHD(root)) {
+            AOW_LOG("[aow] open FAIL: %s\n", fs.GetLastError().c_str());
+            rc = 1;
+        } else {
+            AOW_LOG("[aow] open OK: FLAT inodes=%llu, overlay=%llu\n",
+                    (unsigned long long)fs.Aow().Fs().flat().inodeCount(),
+                    (unsigned long long)fs.Aow().Fs().overlay().count());
+            std::vector<FileInfo> entries;
+            if (!fs.ListDirectoryInfo("/", entries)) {
+                AOW_LOG("[aow] list FAIL: %s\n", fs.GetLastError().c_str());
+                rc = 1;
+            } else {
+                AOW_LOG("[aow] root entries=%zu\n", entries.size());
+                int shown = 0;
+                for (const auto& e : entries) {
+                    if (shown++ >= 8) break;
+                    AOW_LOG("[aow]   %s%s mode=0%o size=%llu\n", e.name.c_str(),
+                            e.is_dir ? "/" : "", e.mode,
+                            (unsigned long long)e.size);
+                }
+                bool ok = false;
+                uint64_t sz = fs.GetFileSize("/init.rc", &ok);
+                AOW_LOG("[aow] init.rc size=%llu ok=%d\n",
+                        (unsigned long long)sz, ok ? 1 : 0);
+                char tmp[MAX_PATH] = {0};
+                GetTempPathA(MAX_PATH, tmp);
+                strcat_s(tmp, "vee_aow_init.rc");
+                bool copied = ok && fs.CopyFileToHost("/init.rc", tmp);
+                uint64_t got = AOWManager::GetHostSizeRecursive(tmp);
+                AOW_LOG("[aow] init.rc export: %s (%llu bytes)\n",
+                        copied ? "ok" : "FAIL", (unsigned long long)got);
+                if (!copied || got != sz) rc = 1;
+                remove(tmp);
+                if (!ok) rc = 1;
+            }
+            fs.CloseVHD();
+        }
+        if (argv) LocalFree(argv);
+        if (log) fclose(log);
+        AOW_LOG("[aow] %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
+#undef AOW_LOG
+    }
+    // Real CLI mode (--dump/--export/--import/--info/--help).
+    // Selftest flags above take precedence and return before this point.
+    if (lpCmdLine) {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        int cliResult = 0;
+        bool handled = argv ? TryRunCli(argc, argv, cliResult) : false;
+        if (argv) LocalFree(argv);
+        if (handled) return cliResult;
+    }
+
     WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L, hInstance, nullptr, nullptr, nullptr, nullptr, L"VirtualExt4ExplorerClass", nullptr };
     ::RegisterClassExW(&wc);
     HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"Virtual Ext4 Explorer", WS_OVERLAPPEDWINDOW, 100, 100, 1024, 768, nullptr, nullptr, wc.hInstance, nullptr);
     if (!CreateDeviceD3D(hwnd)) return 1;
     ::ShowWindow(hwnd, SW_SHOWDEFAULT); ::UpdateWindow(hwnd);
-    ::DragAcceptFiles(hwnd, TRUE);
-    
-    // Allow drag-and-drop messages through Windows User Interface Privilege Isolation (UIPI)
-    // if running with elevated administrator privileges.
-    typedef BOOL(WINAPI* LPFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PVOID);
-    typedef BOOL(WINAPI* LPFN_ChangeWindowMessageFilter)(UINT, DWORD);
-    HMODULE hUser32 = ::GetModuleHandleA("user32.dll");
-    if (hUser32) {
-        LPFN_ChangeWindowMessageFilterEx pChangeWindowMessageFilterEx = 
-            (LPFN_ChangeWindowMessageFilterEx)::GetProcAddress(hUser32, "ChangeWindowMessageFilterEx");
-        LPFN_ChangeWindowMessageFilter pChangeWindowMessageFilter = 
-            (LPFN_ChangeWindowMessageFilter)::GetProcAddress(hUser32, "ChangeWindowMessageFilter");
-        if (pChangeWindowMessageFilterEx) {
-            pChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, 1 /* MSGFLT_ALLOW */, NULL);
-            pChangeWindowMessageFilterEx(hwnd, 0x0049 /* WM_COPYGLOBALDATA */, 1 /* MSGFLT_ALLOW */, NULL);
-            pChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, 1 /* MSGFLT_ALLOW */, NULL);
-        } else if (pChangeWindowMessageFilter) {
-            pChangeWindowMessageFilter(WM_DROPFILES, 1 /* MSGFLT_ADD */);
-            pChangeWindowMessageFilter(0x0049 /* WM_COPYGLOBALDATA */, 1 /* MSGFLT_ADD */);
-            pChangeWindowMessageFilter(WM_COPYDATA, 1 /* MSGFLT_ADD */);
-        }
-    }
-
     IMGUI_CHECKVERSION(); ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
+    if (GetFileAttributesA("C:/Windows/Fonts/segoeui.ttf") != INVALID_FILE_ATTRIBUTES)
+        ImGui::GetIO().Fonts->AddFontFromFileTTF("C:/Windows/Fonts/segoeui.ttf", 16);
+    auto& style = ImGui::GetStyle();
+    style.WindowPadding = ImVec2(14, 12);
+    style.FramePadding = ImVec2(10, 6);
+    style.CellPadding = ImVec2(9, 5);
+    style.ItemSpacing = ImVec2(7, 7);
+    style.FrameRounding = style.PopupRounding = style.ChildRounding = 7;
+    style.Colors[ImGuiCol_WindowBg] = ImColor(21,24,31);
+    style.Colors[ImGuiCol_ChildBg] = ImColor(27,31,40);
+    style.Colors[ImGuiCol_PopupBg] = ImColor(34,39,50);
+    style.Colors[ImGuiCol_Button] = style.Colors[ImGuiCol_FrameBg] = ImColor(42,49,63);
+    style.Colors[ImGuiCol_Header] = ImColor(37,77,113);
+    style.Colors[ImGuiCol_HeaderHovered] = ImColor(49,83,115);
     ImGui_ImplWin32_Init(hwnd); ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
     ExplorerApp app;
-    g_pAppInstance = &app;
     bool done = false;
     while (!done) {
         MSG msg; while (::PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) { ::TranslateMessage(&msg); ::DispatchMessage(&msg); if (msg.message == WM_QUIT) done = true; }
@@ -933,6 +1037,8 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_pSwapChain->Present(1, 0);
     }
+    app.WaitForWorker();
+    if (!app.vhd.FlushNoLock()) MessageBoxA(nullptr, app.vhd.GetLastError().c_str(), "Disk flush failed", MB_ICONERROR);
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
     CleanupDeviceD3D(); ::DestroyWindow(hwnd); ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return 0;
@@ -954,21 +1060,6 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
     switch (msg) {
     case WM_SIZE: if (g_pd3dDevice != nullptr && wParam != SIZE_MINIMIZED) { CleanupRenderTarget(); g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0); CreateRenderTarget(); } return 0;
-    case WM_DROPFILES:
-        if (g_pAppInstance) {
-            HDROP hDrop = (HDROP)wParam;
-            UINT fileCount = DragQueryFileA(hDrop, 0xFFFFFFFF, NULL, 0);
-            std::vector<std::string> droppedPaths;
-            for (UINT i = 0; i < fileCount; i++) {
-                char szFilePath[MAX_PATH];
-                if (DragQueryFileA(hDrop, i, szFilePath, MAX_PATH)) {
-                    droppedPaths.push_back(szFilePath);
-                }
-            }
-            DragFinish(hDrop);
-            g_pAppInstance->HandleDroppedFiles(droppedPaths);
-        }
-        return 0;
     case WM_SYSCOMMAND: if ((wParam & 0xFFF0) == SC_KEYMENU) return 0; break;
     case WM_DESTROY: ::PostQuitMessage(0); return 0;
     }

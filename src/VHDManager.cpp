@@ -9,8 +9,10 @@
  */
 
 #include "VHDManager.h"
+#include "VhdxReader.h"
 #include <initguid.h>
 #include <virtdisk.h>
+#include <shlobj.h>
 #include <winioctl.h>
 #pragma comment(lib, "virtdisk.lib")
 
@@ -21,6 +23,7 @@ extern "C" {
 
 #include <cstring>
 #include <cstdio>
+#include "StagedFile.h"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -185,20 +188,41 @@ bool VHDManager::OpenVHD(const std::string& path) {
     }
     if (ext == ".vhdx") {
         VIRTUAL_STORAGE_TYPE st = { VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
-        std::wstring wp(path.begin(), path.end()); HANDLE h = NULL;
+        int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+        if (!len) { m_last_error = "Invalid UTF-8 disk path."; return false; }
+        std::wstring wp(len, 0);
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wp.data(), len);
+        auto browse = [&]() {
+            m_hVHD = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (m_hVHD == INVALID_HANDLE_VALUE) {
+                m_last_error = MakeError("Cannot read VHDX. Close the emulator first. Windows error: ", (unsigned long)::GetLastError());
+                return false;
+            }
+            m_reader = new VhdxReader();
+            m_fileReadOnly = true;
+            if (m_reader->open(m_hVHD, GetDiskSize(m_hVHD), m_last_error) &&
+                ParseMappedPartitions(m_reader->size)) return true;
+            CloseVHD();
+            return false;
+        };
+        if (!IsUserAnAdmin()) return browse();
+        HANDLE h = NULL;
         DWORD oret = OpenVirtualDisk(&st, wp.c_str(), VIRTUAL_DISK_ACCESS_ALL, OPEN_VIRTUAL_DISK_FLAG_NONE, NULL, &h);
+        if (oret == ERROR_PRIVILEGE_NOT_HELD || oret == ERROR_ACCESS_DENIED) return browse();
         if (oret != ERROR_SUCCESS) { m_last_error = MakeError("OpenVirtualDisk failed: ", oret); return false; }
         
         ATTACH_VIRTUAL_DISK_PARAMETERS ap = {};
         ap.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
         DWORD aret = AttachVirtualDisk(h, NULL, ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, 0, &ap, NULL);
         if (aret != ERROR_SUCCESS) {
-            CloseHandle(h); m_last_error = MakeError("AttachVirtualDisk failed: ", aret); return false;
+            CloseHandle(h);
+            if (aret == ERROR_PRIVILEGE_NOT_HELD || aret == ERROR_ACCESS_DENIED) return browse();
+            m_last_error = MakeError("AttachVirtualDisk failed: ", aret); return false;
         }
         WCHAR dp[MAX_PATH]; ULONG dps = sizeof(dp); GetVirtualDiskPhysicalPath(h, &dps, dp);
         m_hVHD = CreateFileW(dp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         if (m_hVHD == INVALID_HANDLE_VALUE) {
-            // Try read-only
+            m_fileReadOnly = true;
             m_hVHD = CreateFileW(dp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         }
         if (m_hVHD == INVALID_HANDLE_VALUE) {
@@ -209,6 +233,10 @@ bool VHDManager::OpenVHD(const std::string& path) {
         return ParsePartitions();
     }
     m_hVHD = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (m_hVHD == INVALID_HANDLE_VALUE && ext == ".vdi") {
+        m_fileReadOnly = true;
+        m_hVHD = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    }
     if (m_hVHD == INVALID_HANDLE_VALUE) {
         m_last_error = MakeError("Failed to open file (error ", (unsigned long)::GetLastError());
         return false;
@@ -217,8 +245,13 @@ bool VHDManager::OpenVHD(const std::string& path) {
         VDIHeader hdr; DWORD br;
         SetFilePointer(m_hVHD, 0, NULL, FILE_BEGIN);
         ReadFile(m_hVHD, &hdr, sizeof(hdr), &br, NULL);
-        if (hdr.u32Signature != 0xBEDA107F) {
-            m_last_error = MakeError("Not a valid VDI file (bad signature): ", m_vhd_path.c_str());
+        if (br != sizeof(hdr) || hdr.u32Signature != 0xBEDA107F ||
+            (hdr.u32ImageType != 1 && hdr.u32ImageType != 2) || hdr.u32BlockExtraData ||
+            !hdr.u32BlockSize || hdr.u32BlockSize%512 || !hdr.u32BlocksInImage ||
+            hdr.u32BlocksInImage > (1u<<24) || !hdr.u64DiskSize ||
+            hdr.u64DiskSize > uint64_t(hdr.u32BlocksInImage)*hdr.u32BlockSize ||
+            uint64_t(hdr.u32OffsetBlocks)+4ULL*hdr.u32BlocksInImage > hdr.u32OffsetData) {
+            m_last_error = MakeError("Unsupported or invalid VDI header: ", m_vhd_path.c_str());
             CloseVHD();
             return false;
         }
@@ -232,41 +265,40 @@ bool VHDManager::OpenVHD(const std::string& path) {
         // Read the block allocation table
         g_dynVDI.bat = new uint32_t[hdr.u32BlocksInImage];
         LARGE_INTEGER li; li.QuadPart = hdr.u32OffsetBlocks;
-        SetFilePointerEx(m_hVHD, li, NULL, FILE_BEGIN);
-        ReadFile(m_hVHD, g_dynVDI.bat, hdr.u32BlocksInImage * 4, &br, NULL);
-
-        // Read virtual sector 0 (MBR) through the BAT translation.
-        uint8_t s0[512]; memset(s0, 0, sizeof(s0));
-        {
-            uint32_t bi = 0; // virtual offset 0 -> block 0, sub-offset 0
-            if (bi < g_dynVDI.blocks_in_image && g_dynVDI.bat[bi] != 0xFFFFFFFF) {
-                LARGE_INTEGER pli;
-                pli.QuadPart = (uint64_t)g_dynVDI.data_offset + (uint64_t)g_dynVDI.bat[bi] * g_dynVDI.block_size;
-                SetFilePointerEx(m_hVHD, pli, NULL, FILE_BEGIN);
-                ReadFile(m_hVHD, s0, 512, &br, NULL);
-            }
-        }
-        MBR* mbr = (MBR*)s0;
-        if (mbr->signature == 0xAA55) {
-            for (int i = 0; i < 4; i++) {
-                if (mbr->partitions[i].partition_type == 0) continue;
-                PartitionInfo info = {
-                    mbr->partitions[i].partition_type,
-                    (uint64_t)mbr->partitions[i].lba_start * 512,
-                    (uint64_t)mbr->partitions[i].sector_count * 512,
-                    mbr->partitions[i].partition_type == 0x83
-                };
-                m_partitions.push_back(info);
-            }
-        }
-        if (m_partitions.empty()) {
-            // No partition table: treat the whole disk as a raw ext4 image.
-            PartitionInfo info = { 0x83, 0, hdr.u64DiskSize, true };
-            m_partitions.push_back(info);
-        }
-        return true;
+        if (!SetFilePointerEx(m_hVHD, li, NULL, FILE_BEGIN) ||
+            !ReadFile(m_hVHD, g_dynVDI.bat, hdr.u32BlocksInImage*4, &br, NULL) ||
+            br != hdr.u32BlocksInImage*4) {
+            m_last_error = "Cannot read VDI block map.";
+        } else if (ParseMappedPartitions(hdr.u64DiskSize)) return true;
+        CloseVHD();
+        return false;
     }
-    if (!ReadVHDFooter()) { CloseVHD(); return false; }
+    if (!ReadVHDFooter()) {
+        // Raw ext4 has no VHD header. Fixed VHDs carry their footer at EOF.
+        bool supported = IsExt4Filesystem(0);
+        if (!supported && (ext == ".img" || ext == ".bin" || ext == ".raw")) {
+            uint16_t signature = 0;
+            DWORD bytes = 0;
+            SetFilePointer(m_hVHD, 510, NULL, FILE_BEGIN);
+            supported = ReadFile(m_hVHD, &signature, sizeof(signature), &bytes, NULL)
+                && bytes == sizeof(signature) && signature == 0xAA55;
+        }
+        if (!supported && ext == ".vhd") {
+            LARGE_INTEGER offset;
+            offset.QuadPart = -512;
+            uint8_t sector[512] = {};
+            DWORD bytes = 0;
+            supported = SetFilePointerEx(m_hVHD, offset, NULL, FILE_END)
+                && ReadFile(m_hVHD, sector, sizeof(sector), &bytes, NULL) && bytes == sizeof(sector)
+                && memcmp(sector, "conectix", 8) == 0
+                && _byteswap_ulong(reinterpret_cast<VHDFooter*>(sector)->disk_type) == 2;
+        }
+        if (!supported) {
+            CloseVHD();
+            m_last_error = "Expected a VHD, raw ext4 filesystem or partitioned disk image.";
+            return false;
+        }
+    }
     return ParsePartitions();
 }
 
@@ -275,12 +307,14 @@ void VHDManager::CloseVHD() {
     // Unmount without re-locking is fine (recursive), call directly.
     if (m_ext4_mounted) {
         ext4_cache_flush("/");
-        if (m_hVHD != INVALID_HANDLE_VALUE) FlushFileBuffers(m_hVHD);
+        if (!m_readOnly && m_hVHD != INVALID_HANDLE_VALUE) FlushFileBuffers(m_hVHD);
         ext4_umount("/"); ext4_device_unregister("vhd");
         if (m_bdif) delete[] m_bdif->ph_bbuf; delete m_bdif; delete m_ext4_bdev;
         m_bdif = nullptr; m_ext4_bdev = nullptr; m_ext4_mounted = false;
     }
     if (g_dynVHD.bat) delete[] g_dynVHD.bat; g_dynVHD.bat = nullptr; g_dynVHD.is_dynamic = false;
+    delete m_reader; m_reader = nullptr;
+    m_readOnly = m_fileReadOnly = false;
     if (g_dynVDI.bat) delete[] g_dynVDI.bat; g_dynVDI.bat = nullptr; g_dynVDI = {};
     if (m_hVHD != INVALID_HANDLE_VALUE) CloseHandle(m_hVHD); m_hVHD = INVALID_HANDLE_VALUE;
     if (m_isVirtDiskAttached) { DetachVirtualDisk(m_virtDiskHandle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0); CloseHandle(m_virtDiskHandle); }
@@ -340,20 +374,14 @@ int VHDManager::BlockOpen(struct ext4_blockdev* bdev) { return EOK; }
 int VHDManager::BlockClose(struct ext4_blockdev* bdev) { return EOK; }
 int VHDManager::BlockRead(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id, uint32_t blk_cnt) {
     VHDBlockDevice* vhd = (VHDBlockDevice*)bdev->bdif->p_user; uint8_t* out = (uint8_t*)buf;
+    if (blk_id > vhd->partition_size/512 || blk_cnt > vhd->partition_size/512-blk_id) return EIO;
+    if (vhd->owner->m_reader || g_dynVDI.is_vdi)
+        return vhd->owner->ReadMapped(vhd->partition_offset+blk_id*512, out, uint64_t(blk_cnt)*512) ? EOK : EIO;
     uint32_t i = 0;
     while (i < blk_cnt) {
         uint64_t start_voff = vhd->partition_offset + ((blk_id + i) * 512);
         uint64_t start_poff;
-        if (g_dynVDI.is_vdi) {
-            uint32_t bi = (uint32_t)(start_voff / g_dynVDI.block_size);
-            uint32_t oi = (uint32_t)(start_voff % g_dynVDI.block_size);
-            if (bi >= g_dynVDI.blocks_in_image || g_dynVDI.bat[bi] == 0xFFFFFFFF) {
-                memset(out + i*512, 0, 512);
-                i++;
-                continue;
-            }
-            start_poff = (uint64_t)g_dynVDI.data_offset + (uint64_t)g_dynVDI.bat[bi] * g_dynVDI.block_size + oi;
-        } else if (g_dynVHD.is_dynamic) {
+        if (g_dynVHD.is_dynamic) {
             uint32_t bi = (uint32_t)(start_voff / g_dynVHD.block_size);
             uint32_t oi = (uint32_t)(start_voff % g_dynVHD.block_size);
             uint32_t bat = g_dynVHD.bat[bi];
@@ -373,12 +401,7 @@ int VHDManager::BlockRead(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id
         while (i + run_cnt < blk_cnt) {
             uint64_t next_voff = vhd->partition_offset + ((blk_id + i + run_cnt) * 512);
             uint64_t next_poff;
-            if (g_dynVDI.is_vdi) {
-                uint32_t bi = (uint32_t)(next_voff / g_dynVDI.block_size);
-                uint32_t oi = (uint32_t)(next_voff % g_dynVDI.block_size);
-                if (bi >= g_dynVDI.blocks_in_image || g_dynVDI.bat[bi] == 0xFFFFFFFF) break;
-                next_poff = (uint64_t)g_dynVDI.data_offset + (uint64_t)g_dynVDI.bat[bi] * g_dynVDI.block_size + oi;
-            } else if (g_dynVHD.is_dynamic) {
+            if (g_dynVHD.is_dynamic) {
                 uint32_t bi = (uint32_t)(next_voff / g_dynVHD.block_size);
                 uint32_t oi = (uint32_t)(next_voff % g_dynVHD.block_size);
                 uint32_t bat = g_dynVHD.bat[bi];
@@ -408,6 +431,7 @@ int VHDManager::BlockRead(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id
 
 int VHDManager::BlockWrite(struct ext4_blockdev* bdev, const void* buf, uint64_t blk_id, uint32_t blk_cnt) {
     VHDBlockDevice* vhd = (VHDBlockDevice*)bdev->bdif->p_user; const uint8_t* in = (const uint8_t*)buf;
+    if (vhd->owner->m_readOnly || blk_id > vhd->partition_size/512 || blk_cnt > vhd->partition_size/512-blk_id) return EIO;
     uint32_t i = 0;
     while (i < blk_cnt) {
         uint64_t start_voff = vhd->partition_offset + ((blk_id + i) * 512);
@@ -416,11 +440,11 @@ int VHDManager::BlockWrite(struct ext4_blockdev* bdev, const void* buf, uint64_t
             uint32_t bi = (uint32_t)(start_voff / g_dynVDI.block_size);
             uint32_t oi = (uint32_t)(start_voff % g_dynVDI.block_size);
             if (bi >= g_dynVDI.blocks_in_image) return EIO;
-            if (g_dynVDI.bat[bi] == 0xFFFFFFFF) {
+            if (g_dynVDI.bat[bi] >= 0xFFFFFFFE) {
                 bool has_alloc = false;
                 uint32_t max_blk = 0;
                 for (uint32_t j = 0; j < g_dynVDI.blocks_in_image; j++)
-                    if (g_dynVDI.bat[j] != 0xFFFFFFFF) { if (!has_alloc || g_dynVDI.bat[j] > max_blk) max_blk = g_dynVDI.bat[j]; has_alloc = true; }
+                    if (g_dynVDI.bat[j] < 0xFFFFFFFE) { if (!has_alloc || g_dynVDI.bat[j] > max_blk) max_blk = g_dynVDI.bat[j]; has_alloc = true; }
                 uint32_t new_blk = has_alloc ? (max_blk + 1) : 0;
                 LARGE_INTEGER bpos; bpos.QuadPart = (uint64_t)g_dynVDI.bat_offset + (uint64_t)bi * 4;
                 if (!SetFilePointerEx(vhd->hFile, bpos, NULL, FILE_BEGIN)) return EIO;
@@ -460,7 +484,7 @@ int VHDManager::BlockWrite(struct ext4_blockdev* bdev, const void* buf, uint64_t
             if (g_dynVDI.is_vdi) {
                 uint32_t bi = (uint32_t)(next_voff / g_dynVDI.block_size);
                 uint32_t oi = (uint32_t)(next_voff % g_dynVDI.block_size);
-                if (bi >= g_dynVDI.blocks_in_image || g_dynVDI.bat[bi] == 0xFFFFFFFF) break;
+                if (bi >= g_dynVDI.blocks_in_image || g_dynVDI.bat[bi] >= 0xFFFFFFFE) break;
                 next_poff = (uint64_t)g_dynVDI.data_offset + (uint64_t)g_dynVDI.bat[bi] * g_dynVDI.block_size + oi;
             } else if (g_dynVHD.is_dynamic) {
                 uint32_t bi = (uint32_t)(next_voff / g_dynVHD.block_size);
@@ -492,10 +516,13 @@ int VHDManager::BlockWrite(struct ext4_blockdev* bdev, const void* buf, uint64_t
 }
 
 bool VHDManager::FlushNoLock() {
-    if (!m_ext4_mounted) return true;
+    if (!m_ext4_mounted || m_readOnly) return true;
     int rc = ext4_cache_flush("/");
     if (rc != EOK) { m_last_error = MakeError("ext4_cache_flush failed: ", rc); return false; }
-    if (m_hVHD != INVALID_HANDLE_VALUE) FlushFileBuffers(m_hVHD);
+    if (m_hVHD != INVALID_HANDLE_VALUE && !FlushFileBuffers(m_hVHD)) {
+        m_last_error = MakeError("Host flush failed: ", (unsigned long)::GetLastError());
+        return false;
+    }
     return true;
 }
 
@@ -504,24 +531,41 @@ bool VHDManager::MountExt4Partition(int idx) {
     if (idx < 0 || idx >= (int)m_partitions.size()) { m_last_error = "Invalid partition index"; return false; }
     const PartitionInfo& p = m_partitions[idx]; if (!p.is_ext4) { m_last_error = "Partition is not ext4"; return false; }
     UnmountExt4();
-    m_block_device = { m_hVHD, p.offset, p.size, 512 };
+    m_readOnly = m_fileReadOnly;
+    if (g_dynVDI.is_vdi) {
+        uint32_t revision = 0;
+        if (!ReadMapped(p.offset+1024+76, (uint8_t*)&revision, 4)) { m_last_error = "Cannot read filesystem version."; return false; }
+        if (!revision) m_readOnly = true;
+        uint32_t flags = 0;
+        if (!ReadMapped(p.offset+1024+100, (uint8_t*)&flags, 4)) { m_last_error = "Cannot read ext4 flags."; return false; }
+        if (flags & 0x4000) m_readOnly = true; // EXT4_FEATURE_RO_COMPAT_SHARED_BLOCKS
+    }
+    m_block_device = { this, m_hVHD, p.offset, p.size, 512 };
     m_ext4_bdev = new ext4_blockdev(); memset(m_ext4_bdev, 0, sizeof(ext4_blockdev));
     m_bdif = new ext4_blockdev_iface(); memset(m_bdif, 0, sizeof(ext4_blockdev_iface));
     m_bdif->open = BlockOpen; m_bdif->bread = BlockRead; m_bdif->bwrite = BlockWrite; m_bdif->close = BlockClose;
     m_bdif->ph_bsize = 512; m_bdif->ph_bcnt = p.size / 512; m_bdif->ph_bbuf = new uint8_t[512]; m_bdif->p_user = &m_block_device;
     m_ext4_bdev->bdif = m_bdif; m_ext4_bdev->part_size = p.size;
+    auto releaseFailedMount = [this]() {
+        delete[] m_bdif->ph_bbuf;
+        delete m_bdif;
+        delete m_ext4_bdev;
+        m_bdif = nullptr;
+        m_ext4_bdev = nullptr;
+    };
     int rc = ext4_device_register(m_ext4_bdev, "vhd");
-    if (rc != EOK) { m_last_error = MakeError("ext4_device_register failed: ", rc); return false; }
-    rc = ext4_mount("vhd", "/", false);
-    if (rc != EOK) { m_last_error = MakeError("ext4_mount failed: ", rc); ext4_device_unregister("vhd"); return false; }
-    m_ext4_mounted = true; m_mounted_partition_index = idx; return true;
+    if (rc != EOK) { m_last_error = MakeError("ext4_device_register failed: ", rc); releaseFailedMount(); return false; }
+    rc = ext4_mount("vhd", "/", m_readOnly);
+    if (rc != EOK) { m_last_error = MakeError("ext4_mount failed: ", rc); ext4_device_unregister("vhd"); releaseFailedMount(); return false; }
+    m_ext4_mounted = true; m_mounted_partition_index = idx;
+    return true;
 }
 
 void VHDManager::UnmountExt4() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_ext4_mounted) return;
     ext4_cache_flush("/");
-    if (m_hVHD != INVALID_HANDLE_VALUE) FlushFileBuffers(m_hVHD);
+    if (!m_readOnly && m_hVHD != INVALID_HANDLE_VALUE) FlushFileBuffers(m_hVHD);
     ext4_umount("/"); ext4_device_unregister("vhd");
     if (m_bdif) delete[] m_bdif->ph_bbuf; delete m_bdif; delete m_ext4_bdev;
     m_bdif = nullptr; m_ext4_bdev = nullptr; m_ext4_mounted = false; m_mounted_partition_index = -1;
@@ -532,6 +576,12 @@ bool VHDManager::FileExists(const std::string& p) { std::lock_guard<std::recursi
 bool VHDManager::CopyFileFromHost(const std::string& h, const std::string& e, ProgressCallback cb) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_ext4_mounted) { m_last_error = "No ext4 filesystem mounted"; return false; }
+    // Only create a new file. Never truncate an existing inode on copy failure.
+    uint32_t existingMode = 0;
+    if (ext4_mode_get(e.c_str(), &existingMode) != ENOENT) {
+        m_last_error = "Destination already exists or is inaccessible: " + e;
+        return false;
+    }
     FILE* hf = fopen(h.c_str(), "rb");
     if (!hf) { m_last_error = std::string("Cannot open host file: ") + h; return false; }
     ext4_file ef;
@@ -572,7 +622,8 @@ bool VHDManager::CopyFileToHost(const std::string& e, const std::string& h, Prog
     if (!m_ext4_mounted) { m_last_error = "No ext4 filesystem mounted"; return false; }
     ext4_file ef; int rc = ext4_fopen(&ef, e.c_str(), "rb");
     if (rc != EOK) { m_last_error = MakeError("ext4 open failed: ", rc); return false; }
-    FILE* hf = fopen(h.c_str(), "wb"); if (!hf) { m_last_error = std::string("Cannot create host file: ") + h; ext4_fclose(&ef); return false; }
+    StagedFile output(h);
+    FILE* hf = output.get(); if (!hf) { m_last_error = std::string("Cannot create host file: ") + h; ext4_fclose(&ef); return false; }
     const size_t buf_size = 256 * 1024;
     std::vector<char> b(buf_size);
     size_t br = 0;
@@ -586,8 +637,7 @@ bool VHDManager::CopyFileToHost(const std::string& e, const std::string& h, Prog
         if (cb) cb(br);
     }
     ext4_fclose(&ef);
-    if (fclose(hf) != 0 && ok) { m_last_error = std::string("Error closing host file: ") + h; ok = false; }
-    if (!ok) remove(h.c_str());
+    if (ok && !output.commit()) { m_last_error = std::string("Error committing host file: ") + h; ok = false; }
     return ok;
 }
 
@@ -609,6 +659,12 @@ bool VHDManager::CopyInternal(const std::string& s, const std::string& d) {
         }
     }
     if (rc != EOK) { m_last_error = MakeError("ext4 open src failed: ", rc); return false; }
+    // Only create a new file. Never truncate an existing inode on copy failure.
+    uint32_t existingMode = 0;
+    if (ext4_mode_get(d.c_str(), &existingMode) != ENOENT) {
+        ext4_fclose(&sf); m_last_error = "Destination already exists or is inaccessible: " + d;
+        return false;
+    }
     rc = ext4_fopen(&df, d.c_str(), "wb");
     if (rc != EOK) { m_last_error = MakeError("ext4 create dst failed: ", rc); ext4_fclose(&sf); return false; }
     const size_t buf_size = 256 * 1024;
@@ -624,7 +680,8 @@ bool VHDManager::CopyInternal(const std::string& s, const std::string& d) {
         rc = ext4_fwrite(&df, b.data(), br, &bw);
         if (rc != EOK || bw != br) { m_last_error = MakeError("ext4 write failed: ", rc); ok = false; break; }
     }
-    ext4_fclose(&sf); ext4_fclose(&df);
+    ext4_fclose(&sf);
+    if (ext4_fclose(&df) != EOK) { m_last_error = "Closing destination failed"; ok = false; }
     if (!FlushNoLock() && ok) ok = false;
     if (!ok) { ext4_fremove(d.c_str()); FlushNoLock(); return false; }
     return true;
@@ -633,9 +690,9 @@ bool VHDManager::CopyInternal(const std::string& s, const std::string& d) {
 bool VHDManager::DeleteRecursive(const std::string& p) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_ext4_mounted) { m_last_error = "No ext4 filesystem mounted"; return false; }
-    if (ext4_dir_rm(p.c_str()) == EOK) { FlushNoLock(); return true; }
+    if (ext4_dir_rm(p.c_str()) == EOK) { return FlushNoLock(); }
     int rc = ext4_fremove(p.c_str());
-    if (rc == EOK) { FlushNoLock(); return true; }
+    if (rc == EOK) { return FlushNoLock(); }
     m_last_error = MakeError("delete failed: ", rc);
     return false;
 }
@@ -660,6 +717,10 @@ bool VHDManager::ImportRecursive(const std::string& h, const std::string& e, Pro
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     DWORD attr = GetFileAttributesA(h.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES) { m_last_error = std::string("Cannot access host path: ") + h; return false; }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        m_last_error = "Refusing to follow a reparse point: " + h;
+        return false;
+    }
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return CopyFileFromHost(h, e, cb);
 
     // Create dest dir (ignore EEXIST - it may already be there from a
@@ -673,11 +734,20 @@ bool VHDManager::ImportRecursive(const std::string& h, const std::string& e, Pro
     WIN32_FIND_DATAA fd;
     std::string search = h + "\\*";
     HANDLE hFind = FindFirstFileA(search.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) { FlushNoLock(); return true; } // empty dir
+    if (hFind == INVALID_HANDLE_VALUE) {
+        if (::GetLastError() == ERROR_FILE_NOT_FOUND) return FlushNoLock();
+        m_last_error = "Cannot enumerate directory: " + h;
+        return false;
+    }
     bool ok = true;
     do {
         std::string n = fd.cFileName;
         if (n == "." || n == "..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            m_last_error = "Refusing to follow a reparse point: " + h + "/" + n;
+            ok = false;
+            break;
+        }
         std::string sub_h = h + "\\" + n;
         std::string sub_e = e + (e.back() == '/' ? "" : "/") + n;
         bool child_ok = false;
@@ -685,9 +755,12 @@ bool VHDManager::ImportRecursive(const std::string& h, const std::string& e, Pro
         else child_ok = CopyFileFromHost(sub_h, sub_e, cb);
         if (!child_ok) { ok = false; break; }
     } while (FindNextFileA(hFind, &fd));
+    if (ok && ::GetLastError() != ERROR_NO_MORE_FILES) {
+        m_last_error = "Directory enumeration interrupted: " + h;
+        ok = false;
+    }
     FindClose(hFind);
-    FlushNoLock();
-    return ok;
+    return ok && FlushNoLock();
 }
 
 uint64_t VHDManager::GetExt4SizeRecursive(const std::string& path) {
@@ -715,7 +788,7 @@ uint64_t VHDManager::GetExt4SizeRecursive(const std::string& path) {
 
 uint64_t VHDManager::GetHostSizeRecursive(const std::string& path) {
     DWORD attr = GetFileAttributesA(path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile != INVALID_HANDLE_VALUE) {
@@ -754,8 +827,7 @@ bool VHDManager::Rename(const std::string& o, const std::string& n) {
     if (o == n) return true; // no-op: paste/move onto itself
     int rc = ext4_frename(o.c_str(), n.c_str());
     if (rc != EOK) { m_last_error = MakeError("rename failed: ", rc); return false; }
-    FlushNoLock();
-    return true;
+    return FlushNoLock();
 }
 
 bool VHDManager::ListDirectoryInfo(const std::string& path, std::vector<FileInfo>& entries) {
@@ -793,13 +865,13 @@ bool VHDManager::SetFilePermissions(const std::string& p, uint32_t m) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     int rc = ext4_mode_set(p.c_str(), m);
     if (rc != EOK) { m_last_error = MakeError("chmod failed: ", rc); return false; }
-    FlushNoLock(); return true;
+    return FlushNoLock();
 }
 bool VHDManager::SetFileOwner(const std::string& p, uint32_t u, uint32_t g) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     int rc = ext4_owner_set(p.c_str(), u, g);
     if (rc != EOK) { m_last_error = MakeError("chown failed: ", rc); return false; }
-    FlushNoLock(); return true;
+    return FlushNoLock();
 }
 
 bool VHDManager::SetPermissionsRecursive(const std::string& path, uint32_t mode, bool recurse) {
@@ -837,6 +909,128 @@ bool VHDManager::MakeDirectory(const std::string& p) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     int rc = ext4_dir_mk(p.c_str());
     if (rc != EOK) { m_last_error = MakeError("mkdir failed: ", rc); return false; }
-    FlushNoLock(); return true;
+    return FlushNoLock();
+}
+bool VHDManager::MakeFile(const std::string& p) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!m_ext4_mounted) { m_last_error = "No ext4 filesystem mounted"; return false; }
+    ext4_file f;
+    // Only create a new file. Never truncate an existing inode on copy failure.
+    uint32_t existingMode = 0;
+    if (ext4_mode_get(p.c_str(), &existingMode) != ENOENT) {
+        m_last_error = "Destination already exists or is inaccessible: " + p;
+        return false;
+    }
+    int rc = ext4_fopen(&f, p.c_str(), "wb");
+    if (rc != EOK) { m_last_error = MakeError("create failed: ", rc); return false; }
+    ext4_fclose(&f);
+    return FlushNoLock();
+}
+bool VHDManager::GetFileInfo(const std::string& p, FileInfo& out) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!m_ext4_mounted) { m_last_error = "No ext4 filesystem mounted"; return false; }
+    uint32_t mode = 0, uid = 0, gid = 0;
+    int rc = ext4_mode_get(p.c_str(), &mode);
+    if (rc != EOK) { m_last_error = MakeError("stat failed: ", rc); return false; }
+    ext4_owner_get(p.c_str(), &uid, &gid);
+    bool isDir = false;
+    ext4_dir d;
+    if (ext4_dir_open(&d, p.c_str()) == EOK) { isDir = true; ext4_dir_close(&d); }
+    bool ok = false;
+    uint64_t size = isDir ? 0 : GetFileSize(p, &ok);
+    size_t slash = p.find_last_of('/');
+    out.name = (slash == std::string::npos) ? p : p.substr(slash + 1);
+    out.is_dir = isDir;
+    out.size = size;
+    out.mode = mode;
+    out.uid = uid;
+    out.gid = gid;
+    return true;
 }
 void VHDManager::SetError(const std::string& e) { m_last_error = e; }
+
+bool VHDManager::ListDirectory(const std::string& path, std::vector<std::string>& entries) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    entries.clear();
+    std::vector<FileInfo> info_entries;
+    if (!ListDirectoryInfo(path, info_entries)) return false;
+    for (const auto& e : info_entries) entries.push_back(e.name);
+    return true;
+}
+
+uint64_t VHDManager::GetFileSize(const std::string& path, bool* ok) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (ok) *ok = false;
+    if (!m_ext4_mounted) {
+        m_last_error = "No ext4 filesystem mounted";
+        return 0;
+    }
+    ext4_file f;
+    if (ext4_fopen(&f, path.c_str(), "rb") != EOK) {
+        m_last_error = MakeError("Failed to open file for size: ", path.c_str());
+        return 0;
+    }
+    uint64_t size = ext4_fsize(&f);
+    ext4_fclose(&f);
+    if (ok) *ok = true;
+    return size;
+}
+bool VHDManager::ReadMapped(uint64_t pos, uint8_t* out, uint64_t bytes) {
+    if (m_reader) return m_reader->copy(pos, out, bytes);
+    const auto& v = g_dynVDI;
+    if (!v.is_vdi || pos > v.virtual_size || bytes > v.virtual_size-pos) return false;
+    while (bytes) {
+        auto id = v.bat[pos/v.block_size];
+        auto offset = pos%v.block_size;
+        DWORD take = (DWORD)(std::min)(bytes, v.block_size-offset);
+        if (id >= 0xfffffffeu) memset(out, 0, take);
+        else {
+            if (id >= v.blocks_in_image) return false;
+            LARGE_INTEGER filePos;
+            filePos.QuadPart = v.data_offset + uint64_t(id)*v.block_size + offset;
+            DWORD got = 0;
+            if (!SetFilePointerEx(m_hVHD, filePos, nullptr, FILE_BEGIN) ||
+                !ReadFile(m_hVHD, out, take, &got, nullptr) || got != take) return false;
+        }
+        out += take; pos += take; bytes -= take;
+    }
+    return true;
+}
+
+bool VHDManager::ParseMappedPartitions(uint64_t bytes) {
+    MBR mbr = {};
+    if (!ReadMapped(0, (uint8_t*)&mbr, sizeof(mbr))) {
+        m_last_error = "Cannot read the virtual partition table.";
+        return false;
+    }
+    auto probe = [&](uint64_t lba, uint64_t sectors, uint8_t type) {
+        if (sectors < 4 || lba > bytes/512 || sectors > bytes/512-lba) return;
+        uint16_t magic = 0;
+        if (ReadMapped(lba*512+1080, (uint8_t*)&magic, 2) && magic == 0xef53)
+            m_partitions.push_back({ type, lba*512, sectors*512, true });
+    };
+    auto extended = [](uint8_t t) { return t == 5 || t == 0x0f || t == 0x85; };
+    if (mbr.signature == 0xaa55) {
+        for (const auto& p : mbr.partitions) {
+            if (p.partition_type == 0x83) probe(p.lba_start, p.sector_count, p.partition_type);
+            if (!extended(p.partition_type) || !p.lba_start) continue;
+            // Data offsets are relative to this EBR. Links are relative to the first EBR.
+            uint64_t base = p.lba_start, current = base;
+            uint64_t end = (std::min)(bytes/512, base+p.sector_count);
+            for (int i = 0; i < 256 && current < end; ++i) {
+                MBR ebr = {};
+                if (!ReadMapped(current*512, (uint8_t*)&ebr, sizeof(ebr)) || ebr.signature != 0xaa55) break;
+                const auto& data = ebr.partitions[0];
+                const auto& link = ebr.partitions[1];
+                if (data.partition_type == 0x83 && data.lba_start &&
+                    current+data.lba_start+data.sector_count <= end)
+                    probe(current+data.lba_start, data.sector_count, data.partition_type);
+                if (!extended(link.partition_type) || base+link.lba_start <= current) break;
+                current = base+link.lba_start;
+            }
+        }
+    }
+    if (m_partitions.empty()) probe(0, bytes/512, 0x83);
+    if (m_partitions.empty()) { m_last_error = "No ext filesystem found in the virtual disk."; return false; }
+    return true;
+}

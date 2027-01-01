@@ -2,6 +2,9 @@
 build/
 imgui/
 lwext4/
+redist/
+Driver/
+!Driver/.gitkeep
 
 # Visual Studio files
 .vs/
@@ -22,3 +25,14 @@ lwext4/
 
 # Runtime settings/outputs
 imgui.ini
+
+desktop/obj/
+desktop/bin/
+
+# Cargo builds, disk fixtures and local emulator data
+/rust-gpui/target/
+*.vdi
+*.vhd
+*.vhdx
+*.img
+*.bak

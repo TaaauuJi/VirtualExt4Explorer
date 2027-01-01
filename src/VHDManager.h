@@ -41,7 +41,10 @@ struct PartitionInfo {
 };
 
 
+class VHDManager;
+class VhdxReader;
 struct VHDBlockDevice {
+    VHDManager* owner;
     HANDLE   hFile;
     uint64_t partition_offset;
     uint64_t partition_size;
@@ -65,6 +68,7 @@ public:
 
     bool OpenVHD(const std::string& path);
     void CloseVHD();
+    bool IsReadOnly() const { return m_readOnly; }
     bool IsOpen() const { std::lock_guard<std::recursive_mutex> lock(m_mutex); return m_hVHD != INVALID_HANDLE_VALUE; }
     std::string GetVHDPath() const { std::lock_guard<std::recursive_mutex> lock(m_mutex); return m_vhd_path; }
 
@@ -89,11 +93,15 @@ public:
     bool CopyInternal(const std::string& src_path, const std::string& dst_path);
     bool Rename(const std::string& old_path, const std::string& new_path);
     bool ListDirectoryInfo(const std::string& path, std::vector<FileInfo>& entries);
+    bool ListDirectory(const std::string& path, std::vector<std::string>& entries);
+    uint64_t GetFileSize(const std::string& path, bool* ok = nullptr);
     bool SetFilePermissions(const std::string& path, uint32_t mode);
     bool SetFileOwner(const std::string& path, uint32_t uid, uint32_t gid);
     bool SetPermissionsRecursive(const std::string& path, uint32_t mode, bool recurse);
     bool SetOwnerRecursive(const std::string& path, uint32_t uid, uint32_t gid, bool recurse);
     bool MakeDirectory(const std::string& path);
+    bool MakeFile(const std::string& path);
+    bool GetFileInfo(const std::string& path, FileInfo& out);
 
 
     std::string GetLastError() const { std::lock_guard<std::recursive_mutex> lock(m_mutex); return m_last_error; }
@@ -102,10 +110,16 @@ public:
     // (or from a context that already holds it).
     bool FlushNoLock();
 
+
 private:
 
     bool ReadVHDFooter();
     bool ParsePartitions();
+    bool ParseMappedPartitions(uint64_t bytes);
+    bool ReadMapped(uint64_t offset, uint8_t* out, uint64_t bytes);
+    VhdxReader* m_reader = nullptr;
+    bool m_fileReadOnly = false;
+    bool m_readOnly = false;
     bool IsExt4Filesystem(uint64_t offset);
     void SetError(const std::string& error);
 
