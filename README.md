@@ -4,11 +4,28 @@
 
 ## Rust GPUI for Windows x64
 
-Extract the complete release ZIP into a trusted folder. Keep `ExplorerFS.dll`
-beside `vhd-explorer-gpui.exe` and launch the executable as administrator.
-Windows folders and disk images share a tabbed browser. Stop the emulator and
-back up the disk before writing. Some filesystems, including revision 0 ext2,
+### Which executable should I run?
+
+Extract `VHD-Explorer-win-x64.zip` into a trusted folder. Keep `ExplorerFS.dll`
+beside **`vhd-explorer-gpui.exe`** and double-click the executable. Windows
+requests administrator privileges automatically.
+
+The ZIP includes one executable. Local builds also create
+`build/vhd-explorer-gpui-admin.exe` for older shortcuts. Both files are
+identical and require administrator privileges. You can remove the extra
+copy if no shortcuts use it.
+
+**Before writing**, stop the emulator and back up the disk. Changes are
+written directly to the image. Some filesystems, including revision 0 ext2,
 open read-only even with administrator privileges.
+
+### Windows and mounted disk tabs
+
+Open a disk to get a Mounted disk tab and a This PC tab in the same file list. Browse Windows is also available from the home screen. Use the sidebar to open Windows locations and Ctrl+L to enter an absolute Windows or Linux path.
+
+Select items with Ctrl-click or Ctrl+A, copy with Ctrl+C, switch tabs with Ctrl+Tab and paste with Ctrl+V. Cross-filesystem transfers are copy-only. The Copy to button targets the first open folder on the opposite filesystem. To choose a different destination, paste directly in its tab.
+
+Ctrl+Enter opens a selected folder in a new tab. Ctrl+T duplicates the current tab and Ctrl+W closes it. Space opens Quick View.
 
 ### Build from source
 
@@ -191,9 +208,9 @@ Stop any emulator using the image before editing. Imports and internal copies to
 1. Open a terminal (PowerShell or Command Prompt).
 2. Run `requirements.bat` to automatically download and configure the dependencies (Dear ImGui and lwext4).
 3. Run `build.bat`.
-4. The script will automatically locate your Visual Studio installation, compile the resources (manifest for Admin privileges), and build the standalone executable in the `build/` directory.
+4. The script will automatically locate your Visual Studio installation, compile the resources (manifest for Admin privileges), and build the legacy app, CLI, native bridge and .NET desktop app in `build/`.
 
-The script uses `/O1` optimization for minimum size and `/MT` for static runtime linking, ensuring the output is a single portable executable.
+For the Rust GPUI release, follow [Build from source](#build-from-source).
 
 ---
 
@@ -205,14 +222,3 @@ This project is licensed under the **[GPLv3 License](LICENSE)**.
 
 - [Dear ImGui](https://github.com/ocornut/imgui) - Graphical Interface
 - [lwext4](https://github.com/gabr1el/lwext4) - ext4 implementation
-
-### Windows and mounted disk tabs
-
-Build the native DLL using the repository build.bat, then run rust-gpui/build.bat.
-Both packaged executables launch the same administrator build. Close the emulator before opening a writable disk. Changes to writable disks are applied directly.
-
-Open a disk to get a Mounted disk tab and a This PC tab in the same file list. Browse Windows is also available from the home screen. Use the sidebar to open Windows locations and Ctrl+L to enter an absolute Windows or Linux path.
-
-Select items with Ctrl-click or Ctrl+A, copy with Ctrl+C, switch tabs with Ctrl+Tab and paste with Ctrl+V. Cross-filesystem transfers are copy-only. The Copy to button targets the first open folder on the opposite filesystem. To choose a different destination, paste directly in its tab.
-
-Ctrl+Enter opens a selected folder in a new tab. Ctrl+T duplicates the current tab and Ctrl+W closes it. Space opens Quick View.
