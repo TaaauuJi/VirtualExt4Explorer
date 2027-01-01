@@ -6,8 +6,11 @@
 
 ### Which executable should I run?
 
-Extract `VHD-Explorer-win-x64.zip` into a trusted folder. Keep `ExplorerFS.dll`
-beside **`vhd-explorer-gpui.exe`** and double-click the executable. Windows
+Extract `VHD-Explorer-win-x64.zip` into a trusted folder and double-click
+**`vhd-explorer-gpui.exe`**. `ExplorerFS.dll` is embedded inside the
+executable (extracted automatically to `%TEMP%\VHDExplorer` when needed), and
+it runs as a GUI app with no console window. If you place a separate
+`ExplorerFS.dll` beside the executable, that file is used instead. Windows
 requests administrator privileges automatically.
 
 The ZIP includes one executable. Local builds also create

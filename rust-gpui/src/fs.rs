@@ -60,6 +60,8 @@ extern "C" fn emit_cb(
     });
 }
 
+const EMBEDDED_DLL: &[u8] = include_bytes!("../../build/ExplorerFS.dll");
+
 fn find_dll() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let local = exe.with_file_name("ExplorerFS.dll");
@@ -73,10 +75,19 @@ fn find_dll() -> Result<PathBuf, String> {
             return Ok(dll);
         }
     }
-    Err(format!(
-        "Run the repository build.bat or place ExplorerFS.dll at {}",
-        local.display()
-    ))
+    // Fallback: extract embedded ExplorerFS.dll so the exe works standalone.
+    let temp_dir = std::env::temp_dir().join("VHDExplorer");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp dir {}: {e}", temp_dir.display()))?;
+    let dll_path = temp_dir.join(format!("ExplorerFS-{}.dll", EMBEDDED_DLL.len()));
+    let needs_write = std::fs::metadata(&dll_path)
+        .map(|m| m.len() != EMBEDDED_DLL.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        std::fs::write(&dll_path, EMBEDDED_DLL)
+            .map_err(|e| format!("Failed to extract ExplorerFS.dll: {e}"))?;
+    }
+    Ok(dll_path)
 }
 fn get_bridge() -> Result<&'static Mutex<Bridge>, String> {
     let res = BRIDGE.get_or_init(|| {

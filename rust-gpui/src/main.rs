@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod explorer;
 mod fs;
 mod icons;
